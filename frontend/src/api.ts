@@ -11,7 +11,8 @@ export async function api<T = any>(path: string, data?: unknown, signal?: AbortS
   if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : result.detail?.message || result.message || `La richiesta non è riuscita (${response.status}). Riprova.`);
   return result;
 }
-export const num = (value: number | undefined) => new Intl.NumberFormat('it-IT', {maximumFractionDigits:1}).format(value || 0);
+const numberFormat = new Intl.NumberFormat('it-IT', {maximumFractionDigits:1});
+export const num = (value: number | undefined) => numberFormat.format(value || 0);
 export function date(value?: string, options: Intl.DateTimeFormatOptions = {day:'numeric',month:'short',year:'numeric'}) {
   if (!value) return '—';
   const d = new Date(value);

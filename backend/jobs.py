@@ -48,11 +48,30 @@ def queue_job(kind, chat_id=None, payload=None, settings=None, reject_existing=F
                                  (job["chat_id"] == chat_id or chat_id in job["payload"].get("chat_ids", []))), active[0])
                 raise ValueError("Non ci sono conversazioni da aggiornare.")
             payload["chat_ids"] = remaining
+        elif kind == "analyze" and not chat_id and payload.get("all_pending"):
+            from .sentiment import PROMPT_VERSION
+            if any(not job["chat_id"] for job in active):
+                raise ValueError("Il completamento delle analisi è già in coda o in corso.")
+            # Freeze the selection so retries cannot pick up new moments.
+            selected = {}
+            rows = conn.execute("""
+                SELECT m.chat_id, m.id FROM moments m JOIN chats c ON c.id=m.chat_id
+                WHERE c.archived=0 AND (m.analysis IS NULL OR m.model IS NOT ?
+                    OR json_extract(m.analysis,'$.prompt_version') IS NOT ?)
+                AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.kind='analyze'
+                    AND j.status IN ('queued','running','retry') AND j.chat_id=m.chat_id)
+                ORDER BY m.start DESC, m.id DESC LIMIT ?
+            """, (settings.openai_model, PROMPT_VERSION, max(0, min(settings.analysis_limit, 1000))))
+            for row in rows:
+                selected.setdefault(row["chat_id"], []).append(row["id"])
+            if not selected:
+                raise ValueError("Nessun momento da analizzare fuori dalla coda.")
+            payload = {"moments": selected, "limit": sum(map(len, selected.values()))}
         else:
             if not chat_id:
                 raise ValueError("Seleziona una conversazione da analizzare.")
             for job in active:
-                if job["chat_id"] == chat_id:
+                if job["chat_id"] == chat_id or chat_id in job["payload"].get("moments", {}):
                     if reject_existing:
                         raise ValueError("È già presente un’analisi in corso o in coda per questa conversazione.")
                     return job
@@ -69,7 +88,10 @@ def queue_job(kind, chat_id=None, payload=None, settings=None, reject_existing=F
 
 def list_jobs(settings=None, limit=50):
     with connect(settings) as conn:
-        return [public_job(row) for row in conn.execute("SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,))]
+        jobs = [public_job(row) for row in conn.execute("SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,))]
+    for job in jobs:
+        job["payload"].pop("moments", None)
+    return jobs
 
 
 def claim_job(settings=None):
@@ -123,12 +145,26 @@ async def execute_job(job, service, settings=None):
         progress({"stage": "complete", "chat_total": len(ids), "chat_index": len(ids)})
     elif job["kind"] == "analyze":
         from .sentiment import analyze_chat
-        result = await analyze_chat(job["chat_id"], limit=min(max(int(job["payload"].get("limit", 100)), 1), 1000),
-                                    progress=progress, settings=settings, budget=job.get("progress"))
         from .reports import warm_report
-        progress({**result, "stage": "statistics"})
-        await asyncio.to_thread(warm_report, job["chat_id"], settings)
-        progress({"stage": "request_limit" if result.get("request_limit_reached") else "complete", **result})
+        limit = min(max(int(job["payload"].get("limit", 100)), 1), 1000)
+        selection = job["payload"].get("moments")
+        targets = selection or {job["chat_id"]: None}
+        def analysis_progress(values):
+            progress({**values, "total": limit} if selection else values)
+        for index, (chat_id, ids) in enumerate(targets.items()):
+            if index < state.get("chat_index", 0):
+                continue
+            result = await analyze_chat(chat_id, limit=limit, progress=analysis_progress,
+                                        settings=settings, budget=state, moment_ids=ids)
+            progress({**result, "stage": "statistics"})
+            await asyncio.to_thread(warm_report, chat_id, settings)
+            if result.get("request_limit_reached"):
+                break
+            if selection:
+                progress({"chat_index": index + 1})
+        if selection:
+            progress({"total": limit, "remaining": limit - state.get("completed", 0)})
+        progress({"stage": "request_limit" if state.get("request_limit_reached") else "complete"})
 
 
 async def worker_loop(service, settings=None):

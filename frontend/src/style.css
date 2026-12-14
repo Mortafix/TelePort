@@ -97,3 +97,9 @@
 .tone-filters .tone-count,.tone-filters .selected .tone-count{color:var(--tone);background:color-mix(in srgb,var(--tone) 12%,white)}
 
 .tone-filters button.selected{color:var(--tone);border-color:var(--tone);background:color-mix(in srgb,var(--tone) 10%,white)}
+
+.conversation-actions{display:flex;flex-wrap:wrap;gap:8px}
+@media(max-width:640px){
+  .conversation-actions{width:100%}
+  .conversation-actions .button{flex:1 1 145px;font-size:11px;padding:8px;gap:5px}
+}

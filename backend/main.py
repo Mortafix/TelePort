@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hmac
 import json
 import re
 from contextlib import asynccontextmanager, suppress
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -15,7 +17,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from . import auth
+from . import archive, auth
 from .db import connect, initialize
 from .settings import Settings, get_settings
 from .reports import cached_report, prepare_report, cache_report
@@ -226,7 +228,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return session_payload(auth.new_session(response, settings))
 
     @app.get("/api/chats")
-    def chats(request: Request):
+    def chats(request: Request, compact: bool = False):
         session = auth.find_session(request, settings)
         if not session or (not session.admin and not session.unlocked):
             return {"items": []}
@@ -234,11 +236,46 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not session.admin:
             scope=" AND c.id IN ("+",".join("?" for _ in session.unlocked)+")"
             params=session.unlocked
-        from .sentiment import PROMPT_VERSION
         with connect(settings) as connection:
-            progress={r["chat_id"]:dict(r) for r in connection.execute("SELECT chat_id,COUNT(*) AS total,SUM(CASE WHEN analysis IS NOT NULL AND model=? AND json_extract(analysis,'$.prompt_version')=? THEN 1 ELSE 0 END) AS completed FROM moments GROUP BY chat_id",(settings.openai_model,PROMPT_VERSION))} if session.admin else {}
-            rows = connection.execute("SELECT c.*,MIN(m.date) AS first_message,MAX(m.date) AS last_message,COUNT(m.id) AS message_count,GROUP_CONCAT(DISTINCT substr(m.date,1,4)) AS years FROM chats c LEFT JOIN messages m ON m.chat_id=c.id AND m.deleted=0 WHERE c.archived=0"+scope+" GROUP BY c.id ORDER BY c.title COLLATE NOCASE",params).fetchall()
-        return {"items": [{"id": row["id"], "title": row["title"], "username": row["username"], "locked": bool(row["password_encrypted"]), "accessible": not row["password_encrypted"] or bool(session and (session.admin or row["id"] in session.unlocked)), "message_count": row["message_count"], "first_message": row["first_message"], "last_message": row["last_message"], "last_sync": row["last_sync"], "gap_minutes": row["gap_minutes"], "appearance": json.loads(row["appearance"]), "analysis_progress":progress.get(row["id"],{"total":0,"completed":0}), "years": sorted((row["years"] or "").split(",")) if row["years"] else []} for row in rows]}
+            connection.execute("BEGIN")
+            progress = archive.analysis_progress(connection, settings.openai_model) if session.admin else {}
+            # Two index seeks per chat for the exact bounds, even after a deletion.
+            appearance_column = "c.avatar_key" if compact else "c.appearance"
+            rows = connection.execute(f"""
+                SELECT c.id,c.title,c.username,c.password_encrypted,c.last_sync,c.gap_minutes,{appearance_column},
+                    (SELECT MIN(date) FROM messages WHERE chat_id=c.id AND deleted=0) AS first_message,
+                    (SELECT MAX(date) FROM messages WHERE chat_id=c.id AND deleted=0) AS last_message,
+                    COALESCE(SUM(y.amount),0) AS message_count, GROUP_CONCAT(y.year) AS years
+                FROM chats c LEFT JOIN message_years y ON y.chat_id=c.id
+                WHERE c.archived=0""" + scope + " GROUP BY c.id ORDER BY c.title COLLATE NOCASE", params).fetchall()
+        items = []
+        for row in rows:
+            if compact:
+                key = row["avatar_key"]
+                url = f"/api/chats/{quote(row['id'], safe='')}/avatar?v={key}" if key else ""
+                appearance = {"image": url}
+            else:
+                appearance = json.loads(row["appearance"])
+            items.append({
+                "id": row["id"], "title": row["title"], "username": row["username"],
+                "locked": bool(row["password_encrypted"]), "accessible": True,
+                "message_count": row["message_count"], "first_message": row["first_message"],
+                "last_message": row["last_message"], "last_sync": row["last_sync"],
+                "gap_minutes": row["gap_minutes"], "appearance": appearance,
+                "analysis_progress": progress.get(row["id"], {"total": 0, "completed": 0}),
+                "years": sorted(row["years"].split(",")) if row["years"] else [],
+            })
+        return {"items": items}
+
+    @app.get("/api/chats/{chat_id}/avatar")
+    def avatar(chat_id: str, request: Request):
+        from .customization import validate_image
+        chat = chat_access(chat_id, request)
+        image = validate_image(json.loads(chat["appearance"]).get("image"))
+        if not image:
+            raise HTTPException(404, "Immagine non trovata.")
+        header, data = image.split(",", 1)
+        return Response(base64.b64decode(data), media_type=header[5:].split(";")[0])
 
     def unlock_password(payload, request, chat_id=None):
         session=auth.require_csrf(request,settings)
@@ -408,33 +445,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         auth.require_admin(request, settings)
         from .jobs import list_jobs
         telegram = await request.app.state.telegram.status()
-        from .sentiment import PROMPT_VERSION
         with connect(settings) as db:
-            analysis_progress={r['chat_id']:dict(r) for r in db.execute("SELECT chat_id,COUNT(*) AS total,SUM(CASE WHEN analysis IS NOT NULL AND model=? AND json_extract(analysis,'$.prompt_version')=? THEN 1 ELSE 0 END) AS completed FROM moments GROUP BY chat_id",(settings.openai_model,PROMPT_VERSION))}
-        return {"analysis_progress":analysis_progress,"telegram": telegram, "openai": {"configured": bool(settings.openai_api_key), "model": settings.openai_model, "analysis_limit": settings.analysis_limit}, "jobs": list_jobs(settings=settings), "demo": settings.demo}
+            progress = archive.analysis_progress(db, settings.openai_model)
+        return {"analysis_progress": progress, "telegram": telegram, "openai": {"configured": bool(settings.openai_api_key), "model": settings.openai_model, "analysis_limit": settings.analysis_limit}, "jobs": list_jobs(settings=settings), "demo": settings.demo}
 
     @app.get("/api/admin/overview")
     def admin_overview(request: Request):
         auth.require_admin(request, settings)
-        from .sentiment import PROMPT_VERSION
         with connect(settings) as db:
-            # Separate aggregates avoid multiplying message counts by moment counts.
             db.execute("BEGIN")
-            result = dict(db.execute("""SELECT COUNT(*) AS conversations,
-                SUM(CASE WHEN password_encrypted IS NOT NULL AND password_encrypted<>'' THEN 1 ELSE 0 END) AS protected,
-                MAX(last_sync) AS last_sync FROM chats WHERE archived=0""").fetchone())
-            result.update(dict(db.execute("""SELECT COUNT(*) AS messages, MIN(m.date) AS first_message
-                FROM messages m JOIN chats c ON c.id=m.chat_id WHERE c.archived=0 AND m.deleted=0""").fetchone()))
-            result.update(dict(db.execute("""SELECT COUNT(*) AS moments,
-                SUM(CASE WHEN m.analysis IS NOT NULL THEN 1 ELSE 0 END) AS analyzed,
-                SUM(CASE WHEN m.analysis IS NULL OR m.model IS NULL OR m.model<>?
-                  OR COALESCE(json_extract(m.analysis,'$.prompt_version'),'')<>? THEN 1 ELSE 0 END) AS pending
-                FROM moments m JOIN chats c ON c.id=m.chat_id WHERE c.archived=0""",
-                (settings.openai_model, PROMPT_VERSION)).fetchone()))
-            result['active_jobs'] = db.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running','retry')").fetchone()[0]
-        for key in ('protected','analyzed','pending'):
-            result[key] = result[key] or 0
-        return result
+            return archive.overview(db, settings.openai_model)
 
     @app.get("/api/admin/chats/{chat_id}/password")
     def reveal_password(chat_id: str, request: Request):
@@ -472,12 +492,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not payload.chat_id:
             raise HTTPException(422, "Scegli una conversazione da analizzare.")
         chat_access(payload.chat_id, request, admin_only=True)
+        return enqueue_analysis(payload)
+
+    @app.post("/api/admin/analyze/missing")
+    def analyze_missing(request: Request):
+        admin_mutation(request)
+        return enqueue_analysis(None)
+
+    def enqueue_analysis(payload: JobInput | None):
         if settings.demo:
             raise HTTPException(409, "Nella demo le stime sono illustrative: nessuna richiesta API viene inviata.")
         if not settings.openai_api_key:
             raise HTTPException(409, "Configura OPENAI_API_KEY sul server prima di avviare l'analisi.")
         from .jobs import queue_job
         try:
+            if payload is None:
+                return queue_job("analyze", payload={"all_pending": True}, settings=settings)
             return queue_job("analyze", chat_id=payload.chat_id, payload={"limit": min(payload.limit, settings.analysis_limit)}, settings=settings, reject_existing=True)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc

@@ -72,6 +72,8 @@ La copia della sessione usa il backup SQLite e lascia intatta la sessione origin
 
 Imposta `OPENAI_API_KEY` sul server. Modello predefinito: `gpt-5.4-mini`, configurabile con `OPENAI_MODEL`. Usa Responses API con Structured Outputs, ragionamento basso, `store=False` e validazione di etichette, autori e riferimenti ai messaggi.
 
+In **Amministrazione → Conversazioni**, **Completa analisi AI** mette in coda i momenti mancanti o da aggiornare per modello o versione del prompt, dai più recenti. Esclude le conversazioni archiviate e quelle già in analisi. I due limiti valgono per l’intero gruppo di conversazioni a ogni clic. Se restano momenti da analizzare, premi di nuovo il pulsante al termine del lavoro.
+
 L'analisi si avvia esplicitamente dal pannello admin. `TELEPORT_ANALYSIS_LIMIT` limita i momenti di un lavoro, `TELEPORT_ANALYSIS_REQUEST_LIMIT` il numero massimo di nuove richieste per esecuzione. Una conversazione molto lunga viene divisa in porzioni senza troncare il testo, con un breve contesto sovrapposto. Le porzioni già completate vengono conservate per riprendere un lavoro interrotto. Il pannello attività riporta richieste e token; non esiste una spesa automatica all'apertura dei report o all'importazione.
 
 Un momento termina dopo una pausa di inattività, 30 minuti per impostazione predefinita e configurabile nel file .env. Non viene spezzato artificialmente a mezzanotte. Fingerprint di contenuto e metadati preservano le analisi immutate e invalidano quelle coinvolte in nuove risposte, modifiche o cancellazioni. Modello e versione del prompt partecipano alla cache.
@@ -212,6 +214,8 @@ I messaggi Markdown supportano formattazione, liste, link, codice e tabelle. HTM
 Le analisi elaborano i momenti dal più recente al più vecchio, mantenendo i messaggi di ogni momento in ordine cronologico. Ogni nuova analisi include un breve contesto fattuale, ricercabile nel tab Momenti insieme al testo originale. I contesti delle analisi precedenti vengono creati al successivo rilancio: il cambio di prompt li rende nuovamente eleggibili, senza inviare richieste automaticamente. I messaggi non analizzati non mostrano descrizioni sostitutive.
 
 Le risposte mostrano autore e anteprima del messaggio originale quando disponibile nella stessa chat; riferimenti mancanti o cancellati sono indicati senza consultare altre conversazioni. Poemi presenta la top 10 con tab Tutti/partecipante e messaggi espandibili. L’eliminazione dal tab Conversazioni richiede un dialog di conferma e resta ripristinabile.
+
+Al primo avvio dopo l’aggiornamento, TelePort calcola una sola volta i conteggi per anno e per versione dell’analisi sui dati già presenti. Questa operazione può allungare il primo avvio del server su archivi grandi. SQLite mantiene poi i conteggi nella stessa transazione delle modifiche ai messaggi e ai momenti. Non serve reimportare le chat o ripetere le analisi.
 
 La home admin mostra i totali dell’archivio e le conversazioni recenti. La sidebar si può compattare in una colonna di immagini e icone; la preferenza resta nel browser. La ricerca dei testi e del contesto è integrata nei Momenti; il tab Messaggi è stato eliminato. L’importazione si apre in un dialog.
 

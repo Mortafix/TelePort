@@ -114,7 +114,7 @@ def combine(results: list[dict], aliases: dict) -> dict:
         "prompt_version": PROMPT_VERSION, "chunks": len(results)}
 
 
-async def analyze_chat(chat_id: str, limit=100, progress=None, settings=None, client=None, budget=None):
+async def analyze_chat(chat_id: str, limit=100, progress=None, settings=None, client=None, budget=None, moment_ids=None):
     settings = settings or get_settings()
     if not settings.openai_api_key and client is None:
         raise ValueError("Configura OPENAI_API_KEY per analizzare i momenti")
@@ -126,6 +126,9 @@ async def analyze_chat(chat_id: str, limit=100, progress=None, settings=None, cl
           cache_key TEXT PRIMARY KEY, result TEXT NOT NULL, input_tokens INTEGER NOT NULL,
           output_tokens INTEGER NOT NULL, created_at TEXT NOT NULL)""")
         moments = [moment_dict(m) for m in db.execute("SELECT * FROM moments WHERE chat_id=? ORDER BY start DESC,id DESC", (chat_id,))]
+    if moment_ids is not None:
+        selected = set(moment_ids)
+        moments = [m for m in moments if m["id"] in selected]
     budget = budget or {}
     completed = int(budget.get("completed", 0))
     pending = [m for m in moments if not m["analysis"] or m["model"] != settings.openai_model

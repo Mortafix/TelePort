@@ -552,3 +552,123 @@ def test_download_selected_moment_only_and_checks_chat_membership(client,setting
     assert 'Momento:' in response.text
     assert client.get('/api/chats/b/download',params={'moment_id':moment['id']}).status_code==404
     assert client.get('/api/chats/a/download?moment_id=missing').status_code==404
+
+
+@pytest.mark.parametrize("request_limit", [1, 2])
+def test_complete_analysis_shares_limits_across_chats(client, settings, monkeypatch, request_limit):
+    import asyncio
+    from types import SimpleNamespace
+    from backend.analytics import rebuild_moments
+    from backend.jobs import claim_job, execute_job, list_jobs
+    from backend.sentiment import PROMPT_VERSION
+
+    url = '/api/admin/analyze/missing'
+    assert client.post(url, headers=csrf(client)).status_code in (401, 403)
+    headers = login(client)
+    settings.openai_api_key = 'fake'
+    settings.analysis_limit = 2
+    monkeypatch.setenv('TELEPORT_ANALYSIS_REQUEST_LIMIT', str(request_limit))
+    assert client.post(url, headers=headers).status_code == 409
+    with connect(settings) as db:
+        db.execute("INSERT INTO chats(id,title,archived) VALUES('c','Removed',1)")
+        for day, chat in enumerate(('a','b','a','c'), 25):
+            db.execute("INSERT INTO messages(chat_id,id,sender_id,sender_name,text,date) VALUES(?,?,'1','Alice',?,?)",
+                       (chat, day, chat, f'2026-10-{day}T10:00:00+00:00'))
+    for chat in 'abc':
+        rebuild_moments(chat, settings)
+    with connect(settings) as db:
+        db.execute("UPDATE moments SET analysis=?,model=? WHERE start LIKE '2026-10-27%'",
+                   (json.dumps({'prompt_version': PROMPT_VERSION}), settings.openai_model))
+    assert client.post(url, headers=headers).json()['payload']['limit'] == 2
+    assert client.post(url, headers=headers).status_code == 409
+    assert client.post('/api/admin/analyze', headers=headers, json={'chat_id':'a'}).status_code == 409
+
+    calls = []
+    async def parse(**kwargs):
+        message = json.loads(kwargs['input'][0]['content'])[0]
+        calls.append(message['id'])
+        return SimpleNamespace(usage=None, output_parsed={
+            'label':'neutral', 'summary':'Test', 'emotions':[],
+            'participants':[{'speaker':'S1','label':'neutral','emotions':[]}],
+            'evidence_message_ids':[message['id']]})
+    monkeypatch.setattr('openai.AsyncOpenAI', lambda **kwargs: SimpleNamespace(responses=SimpleNamespace(parse=parse)))
+    monkeypatch.setattr('backend.reports.warm_report', lambda *args: None)
+    asyncio.run(execute_job(claim_job(settings), None, settings))
+    progress = list_jobs(settings)[0]['progress']
+    assert calls == [26, 25][:request_limit]
+    assert progress['requests'] == progress['completed'] == request_limit
+    assert progress['total'] == 2
+    assert progress['stage'] == ('request_limit' if request_limit == 1 else 'complete')
+
+
+def test_archive_counts_migrate_and_track_changes(client, settings):
+    from backend.analytics import rebuild_moments
+    from backend.sentiment import PROMPT_VERSION
+    from backend.sync import mark_deleted, save_messages
+
+    login(client)
+    rebuild_moments('a', settings)
+    with connect(settings) as db:
+        db.execute("UPDATE moments SET model=?,analysis=?", (
+            settings.openai_model, json.dumps({'prompt_version': PROMPT_VERSION})))
+        # Simulate the schema before the upgrade, with existing history.
+        for table in ('messages', 'moments'):
+            for event in ('insert', 'update', 'delete'):
+                db.execute(f'DROP TRIGGER {table}_counts_{event}')
+        db.execute('DROP TABLE message_years')
+        db.execute('DROP TABLE moment_counts')
+    initialize(settings)
+    initialize(settings)
+
+    def totals():
+        data = client.get('/api/admin/overview').json()
+        return tuple(data[k] for k in ('messages', 'moments', 'analyzed', 'pending'))
+
+    def chat():
+        return client.get('/api/chats?compact=true').json()['items'][0]
+
+    assert totals() == (1, 1, 1, 0)
+    settings.openai_model = 'changed'
+    assert totals() == (1, 1, 1, 1)
+    assert chat()['analysis_progress']['completed'] == 0
+    with connect(settings) as db:
+        db.execute("UPDATE moments SET model=?", (settings.openai_model,))
+        db.execute("UPDATE messages SET date='2024-01-01T10:00:00+00:00'")
+        record = dict(db.execute('SELECT * FROM messages').fetchone())
+    assert totals() == (1, 1, 1, 0)
+    record.update(id=2, date='2025-01-01T10:00:00+00:00')
+    assert save_messages('a', [record], settings=settings) == 1
+    assert save_messages('a', [record], settings=settings) == 0
+    assert chat()['years'] == ['2024', '2025']
+    assert mark_deleted('a', [1, 1], settings) == 1
+    rebuild_moments('a', settings)
+    assert totals() == (1, 1, 0, 1)
+    current = chat()
+    assert current['years'] == ['2025']
+    assert current['first_message'] == current['last_message'] == record['date']
+    with connect(settings) as db:
+        db.execute('DELETE FROM messages')
+    rebuild_moments('a', settings)
+    assert totals() == (0, 0, 0, 0)
+    assert chat()['years'] == []
+
+
+def test_compact_list_uses_protected_lazy_avatars(client, settings):
+    image = 'data:image/png;base64,iVBORw0KGgo='
+    with connect(settings) as db:
+        db.execute("UPDATE chats SET appearance=? WHERE id='a'", (json.dumps({'image': image}),))
+    assert client.get('/api/chats/a/avatar').status_code == 403
+    client.post('/api/unlock', json={'password':'alpha'}, headers=csrf(client))
+    result = client.get('/api/chats?compact=true')
+    assert image not in result.text
+    assert 'Chat B' not in result.text
+    url = result.json()['items'][0]['appearance']['image']
+    avatar = client.get(url)
+    assert avatar.headers['content-type'] == 'image/png'
+    assert avatar.headers['cache-control'] == 'no-store'
+    assert avatar.content == b'\x89PNG\r\n\x1a\n'
+    assert client.get('/api/chats/b/avatar').status_code == 403
+    assert client.get('/api/chats').json()['items'][0]['appearance']['image'] == image
+    with connect(settings) as db:
+        db.execute("UPDATE chats SET archived=1 WHERE id='a'")
+    assert client.get(url).status_code == 404

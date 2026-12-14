@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+from .archive import initialize_counts
 from .settings import Settings, get_settings
 
 
@@ -56,6 +57,8 @@ def initialize(settings: Settings | None = None) -> None:
           attempts INTEGER NOT NULL DEFAULT 0, payload TEXT NOT NULL DEFAULT '{}',
           run_after REAL NOT NULL DEFAULT 0, lease_until REAL
         );
+        CREATE INDEX IF NOT EXISTS jobs_created ON jobs(created_at);
+        CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status);
         CREATE TABLE IF NOT EXISTS sessions (
           token_hash TEXT PRIMARY KEY, csrf_token TEXT NOT NULL, admin INTEGER NOT NULL DEFAULT 0,
           unlocked TEXT NOT NULL DEFAULT '[]', expires_at REAL NOT NULL
@@ -69,9 +72,20 @@ def initialize(settings: Settings | None = None) -> None:
           report TEXT NOT NULL, PRIMARY KEY(chat_id,cache_key)
         );
         """)
+        connection.execute("BEGIN IMMEDIATE")
+        initialize_counts(connection)
         columns={r[1] for r in connection.execute("PRAGMA table_info(chats)")}
         if 'appearance' not in columns:
             connection.execute("ALTER TABLE chats ADD COLUMN appearance TEXT NOT NULL DEFAULT '{}'")
+        # Listing chats must not read or transfer full-size base64 images.
+        if 'avatar_key' not in columns:
+            connection.execute("ALTER TABLE chats ADD COLUMN avatar_key TEXT")
+            connection.execute("""UPDATE chats SET avatar_key=hex(randomblob(8))
+                WHERE COALESCE(json_extract(appearance,'$.image'),'')<>''""")
+            for name, event in (("insert", "INSERT"), ("update", "UPDATE OF appearance")):
+                connection.execute(f"""CREATE TRIGGER chats_avatar_{name} AFTER {event} ON chats
+                    BEGIN UPDATE chats SET avatar_key=CASE WHEN COALESCE(json_extract(NEW.appearance,'$.image'),'')<>''
+                        THEN hex(randomblob(8)) END WHERE id=NEW.id; END""")
         if 'archived' not in columns:
             connection.execute("ALTER TABLE chats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
         connection.execute("CREATE TABLE IF NOT EXISTS profile (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL)")

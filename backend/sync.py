@@ -64,21 +64,20 @@ MESSAGE_FIELDS = ("chat_id", "id", "sender_id", "sender_name", "type", "text", "
 def save_messages(chat_id: str, records: list[dict], cursor: int | None = None, settings=None, *, overwrite=True) -> int:
     """Commit one batch and its cursor together; replaying a batch is a no-op."""
     with database(settings) as conn:
-        changes = conn.total_changes
+        changed = 0
         for record in records:
             record=dict(record)
             name=str(record.get('sender_name') or '').strip()
             if not name or name==str(record.get('sender_id')) or name.lstrip('-').isdigit():
                 previous=conn.execute("SELECT sender_name FROM messages WHERE chat_id=? AND sender_id=? AND sender_name<>sender_id AND sender_name<>'' ORDER BY date DESC,id DESC LIMIT 1",(str(chat_id),record.get('sender_id'))).fetchone()
                 if previous and not previous[0].lstrip('-').isdigit():record['sender_name']=previous[0]
-            conn.execute(
+            changed += conn.execute(
                 "INSERT INTO messages (" + ",".join(MESSAGE_FIELDS) + ") VALUES (" + ",".join("?" for _ in MESSAGE_FIELDS) + ") " +
                 ("ON CONFLICT(chat_id,id) DO UPDATE SET " + ",".join(f"{f}=excluded.{f}" for f in MESSAGE_FIELDS[2:]) +
                  " WHERE " + " OR ".join(f"messages.{f} IS NOT excluded.{f}" for f in MESSAGE_FIELDS[2:])
                  if overwrite else "ON CONFLICT(chat_id,id) DO NOTHING"),
                 [record.get(f) for f in MESSAGE_FIELDS],
-            )
-        changed = conn.total_changes - changes
+            ).rowcount
         if changed:
             conn.execute("UPDATE chats SET version=version+1 WHERE id=?", (str(chat_id),))
         if cursor is not None:
@@ -90,10 +89,9 @@ def mark_deleted(chat_id: str, ids: list[int], settings=None) -> int:
     if not ids:
         return 0
     with database(settings) as conn:
-        changes = conn.total_changes
+        changed = 0
         for message_id in ids:
-            conn.execute("UPDATE messages SET deleted=1 WHERE chat_id=? AND id=? AND deleted=0", (str(chat_id), message_id))
-        changed = conn.total_changes - changes
+            changed += conn.execute("UPDATE messages SET deleted=1 WHERE chat_id=? AND id=? AND deleted=0", (str(chat_id), message_id)).rowcount
         if changed:
             conn.execute("UPDATE chats SET version=version+1 WHERE id=?", (str(chat_id),))
     return changed

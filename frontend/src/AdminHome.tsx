@@ -5,7 +5,7 @@ import {ChevronRight,Settings2} from './icons';
 
 export default function AdminHome({chats,onOpen,onAdmin}:{chats:Json[],onOpen:(id:string)=>void,onAdmin:()=>void}){
  const [data,setData]=useState<Json|null>(null),[error,setError]=useState('');
- useEffect(()=>{const controller=new AbortController();api('/admin/overview',undefined,controller.signal).then(setData).catch((e:Error)=>{if(e.name!=='AbortError')setError(e.message);});return()=>controller.abort();},[chats]);
+ useEffect(()=>{const controller=new AbortController();api('/admin/overview',undefined,controller.signal).then(setData).catch((e:Error)=>{if(e.name!=='AbortError')setError(e.message);});return()=>controller.abort();},[]);
  if(error)return <ErrorNotice message={error}/>;
  if(!data)return <Spinner/>;
  const recent=[...chats].sort((a,b)=>(b.last_message||'').localeCompare(a.last_message||'')).slice(0,6);
