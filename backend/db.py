@@ -89,6 +89,24 @@ def initialize(settings: Settings | None = None) -> None:
         if 'archived' not in columns:
             connection.execute("ALTER TABLE chats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
         connection.execute("CREATE TABLE IF NOT EXISTS profile (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL)")
+        # Keep the earliest changed message across batches, events and crashes.
+        # An empty date requests a full rebuild for existing or reconfigured chats.
+        if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='moment_changes'").fetchone():
+            connection.execute("""CREATE TABLE moment_changes (
+                chat_id TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE, since TEXT NOT NULL)""")
+            connection.execute("INSERT INTO moment_changes SELECT id,'' FROM chats")
+            for event, ref, date in (("INSERT", "NEW", "NEW.date"), ("DELETE", "OLD", "OLD.date"),
+                                     ("UPDATE", "NEW", "MIN(OLD.date,NEW.date)")):
+                # A cascading chat deletion must not recreate its pending work.
+                guard = "WHEN EXISTS(SELECT 1 FROM chats WHERE id=OLD.chat_id)" if event == "DELETE" else ""
+                connection.execute(f"""CREATE TRIGGER messages_dirty_{event} AFTER {event} ON messages
+                    {guard} BEGIN INSERT INTO moment_changes VALUES({ref}.chat_id,{date})
+                    ON CONFLICT(chat_id) DO UPDATE SET since=excluded.since WHERE excluded.since<since;
+                    END""")
+            connection.execute("""CREATE TRIGGER gap_dirty AFTER UPDATE OF gap_minutes ON chats
+                WHEN NEW.gap_minutes<>OLD.gap_minutes
+                BEGIN INSERT INTO moment_changes VALUES(NEW.id,'')
+                ON CONFLICT(chat_id) DO UPDATE SET since=''; END""")
         # The segmentation threshold belongs to server configuration, including new imports.
         connection.execute('UPDATE chats SET gap_minutes=?,version=version+1 WHERE gap_minutes<>?',
             (settings.moment_gap_minutes, settings.moment_gap_minutes))

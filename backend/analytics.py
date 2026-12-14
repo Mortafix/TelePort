@@ -60,20 +60,31 @@ def moment_dict(row) -> dict:
     return m
 
 
-def rebuild_moments(chat_id: str, settings=None) -> list[dict]:
+def rebuild_moments(chat_id: str, settings=None, *, incremental=False) -> list[dict]:
+    """Sync only rebuilds the affected suffix. Full callers receive the entire list."""
     from .db import connect
     with connect(settings) as db:
         db.execute("BEGIN IMMEDIATE")
         chat = db.execute("SELECT gap_minutes FROM chats WHERE id=?", (chat_id,)).fetchone()
         if chat is None:
             return []
-        messages = [dict(r) for r in db.execute("SELECT * FROM messages WHERE chat_id=? AND deleted=0 ORDER BY date,id", (chat_id,))]
-        previous = {r["id"]: dict(r) for r in db.execute("SELECT * FROM moments WHERE chat_id=?", (chat_id,))}
+        start = ""
+        if incremental:
+            dirty = db.execute("SELECT since FROM moment_changes WHERE chat_id=?", (chat_id,)).fetchone()
+            if dirty is None:
+                return []
+            # Include the preceding block: even one new message can join two blocks.
+            preceding = db.execute("SELECT MAX(start) FROM moments WHERE chat_id=? AND start<=?",
+                                   (chat_id, dirty["since"])).fetchone()[0]
+            start = preceding or dirty["since"]
+        messages = [dict(r) for r in db.execute(
+            "SELECT * FROM messages WHERE chat_id=? AND deleted=0 AND date>=? ORDER BY date,id", (chat_id, start))]
+        previous = dict(db.execute("SELECT id,fingerprint FROM moments WHERE chat_id=? AND start>=?", (chat_id, start)))
         moments = segment_messages(messages, chat["gap_minutes"])
         changes_before = db.total_changes
         for m in moments:
             old = previous.pop(m["id"], None)
-            if old and old["fingerprint"] == m["fingerprint"]:
+            if old == m["fingerprint"]:
                 continue
             db.execute("""INSERT INTO moments(id,chat_id,start,end,message_ids,fingerprint)
                 VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
@@ -83,6 +94,9 @@ def rebuild_moments(chat_id: str, settings=None) -> list[dict]:
         db.executemany("DELETE FROM moments WHERE id=?", [(id_,) for id_ in previous])
         if db.total_changes != changes_before:
             db.execute("UPDATE chats SET version=version+1 WHERE id=?", (chat_id,))
+        db.execute("DELETE FROM moment_changes WHERE chat_id=?", (chat_id,))
+        if incremental:
+            return []
         return [moment_dict(r) for r in db.execute("SELECT * FROM moments WHERE chat_id=? ORDER BY start", (chat_id,))]
 
 

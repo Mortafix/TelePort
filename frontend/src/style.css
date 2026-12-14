@@ -103,3 +103,5 @@
   .conversation-actions{width:100%}
   .conversation-actions .button{flex:1 1 145px;font-size:11px;padding:8px;gap:5px}
 }
+.sync-summary{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:16px;font-size:12px;line-height:1.6}
+.sync-errors{margin:10px 0 0;padding-left:16px;font-size:12px;color:#a14434;line-height:1.6;overflow-wrap:anywhere}

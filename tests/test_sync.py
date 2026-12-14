@@ -92,6 +92,12 @@ class StoreTests(unittest.TestCase):
         with connect(self.settings) as conn:
             self.assertEqual(conn.execute("SELECT last_message_id FROM chats").fetchone()[0], 9)
 
+    def test_cascading_delete_clears_pending_rebuild(self):
+        save_messages("chat", [message_record("chat", message(1))], 1, self.settings)
+        with connect(self.settings) as db:
+            db.execute("DELETE FROM chats WHERE id='chat'")
+            self.assertIsNone(db.execute("SELECT 1 FROM moment_changes").fetchone())
+
     def test_sync_queue_coalesces_overlapping_scopes(self):
         with connect(self.settings) as conn:
             conn.execute("INSERT INTO chats(id,title) VALUES('second','Seconda')")
@@ -299,6 +305,102 @@ class SyncTests(unittest.IsolatedAsyncioTestCase):
         status = await self.service.status()
         self.assertFalse(status["connected"])
         self.assertIsNone(self.service.client)
+
+    async def test_batch_continues_after_bad_chat_and_retries_only_unfinished_work(self):
+        with connect(self.settings) as db:
+            db.executemany("INSERT INTO chats(id,title,telegram_id,archived) VALUES(?, 'Test', ?, ?)",
+                           [('bad', '10', 0), ('other', '20', 0), ('removed', '30', 1)])
+        queued = queue_job('sync', settings=self.settings)
+        self.assertEqual(queued['payload']['chat_ids'], ['bad', 'chat', 'other'])
+        job = claim_job(self.settings)
+        seen = []
+        async def resolve(entity):
+            seen.append(entity)
+            if entity == 10 and seen.count(10) == 1:
+                raise ValueError('private username')
+            self.client.messages = [message(1), message(2)] if entity == 1234 else [message(1)]
+            return entity
+        self.client.get_entity = resolve
+
+        def warm(chat_id, settings):
+            seen.append(chat_id)
+            if chat_id == 'other' and seen.count('other') == 1:
+                raise RuntimeError('private text')
+
+        with patch('backend.reports.warm_report', warm):
+            with self.assertRaises(TelegramUnavailable):
+                await execute_job(job, self.service, self.settings)
+            self.assertEqual(seen, [10, 1234, 20, 'chat', 'other'])
+            state = list_jobs(self.settings)[0]['progress']
+            self.assertEqual(state['saved'], 3)
+            self.assertEqual(state['synced'], ['chat', 'other'])
+            self.assertEqual(set(state['chat_errors']), {'bad','other'})
+            self.assertNotIn('private', str(state))
+            with connect(self.settings) as db:
+                db.execute("UPDATE jobs SET status='retry'")
+            await execute_job(claim_job(self.settings), self.service, self.settings)
+            self.assertEqual(seen, [10, 1234, 20, 'chat', 'other', 10, 'bad', 'other'])
+        state = list_jobs(self.settings)[0]['progress']
+        self.assertEqual(state['saved'], 4)
+        self.assertEqual(state['stage'], 'complete')
+        self.assertEqual(state['chat_errors'], {})
+        self.assertEqual(state['chat_total'], 3)
+
+    async def test_long_telegram_pause_resumes_at_last_committed_message(self):
+        from backend.sync import TelegramPaused
+        class FloodWaitError(Exception):
+            seconds = 320
+        class Interrupted(FakeClient):
+            async def iter_messages(inner, entity, min_id, reverse):
+                inner.requests.append(min_id)
+                for m in inner.messages:
+                    if m.id > min_id:
+                        yield m
+                    if m.id == 251 and len(inner.requests) == 1:
+                        raise FloodWaitError()
+        self.client = Interrupted([message(i) for i in range(1, 253)])
+        queue_job('sync', settings=self.settings)
+        with self.assertRaises(TelegramPaused) as caught:
+            await execute_job(claim_job(self.settings), self.service, self.settings)
+        self.assertEqual(caught.exception.retry_after, 320)
+        state = list_jobs(self.settings)[0]['progress']
+        self.assertEqual(state['stage'], 'waiting')
+        self.assertEqual(state['saved'], 250)
+        with connect(self.settings) as db:
+            db.execute("UPDATE jobs SET status='retry'")
+        await execute_job(claim_job(self.settings), self.service, self.settings)
+        self.assertEqual(self.client.requests, [0, 250])
+        self.assertEqual(list_jobs(self.settings)[0]['progress']['saved'], 252)
+
+    async def test_incremental_rebuild_preserves_prefix_and_recovers_after_interruption(self):
+        from backend.analytics import rebuild_moments, segment_messages
+
+        def at(identifier, hour, minute):
+            m = message(identifier)
+            m.date = m.date.replace(hour=hour, minute=minute)
+            return m
+        self.client.messages = [at(1, 8, 0), at(2, 10, 0), at(3, 11, 0)]
+        await self.service.sync_chat('chat')
+        with patch('backend.analytics.segment_messages', wraps=segment_messages) as segment:
+            await self.service.sync_chat('chat')
+            segment.assert_not_called()
+            # Simulate a crash after a committed batch that joins two moments.
+            extra = at(4, 10, 30)
+            save_messages('chat', [message_record('chat', extra)], 4, self.settings)
+            self.client.messages.append(extra)
+            await self.service.sync_chat('chat')
+            self.assertEqual([m['id'] for m in segment.call_args.args[0]], [2, 4, 3])
+        with connect(self.settings) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM moments").fetchone()[0], 2)
+        mark_deleted('chat', [4], self.settings)
+        rebuild_moments('chat', self.settings, incremental=True)
+        with connect(self.settings) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM moments").fetchone()[0], 3)
+        self.settings.moment_gap_minutes = 75
+        initialize(self.settings)
+        rebuild_moments('chat', self.settings, incremental=True)
+        with connect(self.settings) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM moments").fetchone()[0], 2)
 
     async def test_sync_job_warms_statistics_in_separate_stage(self):
         queue_job('sync', 'chat', settings=self.settings)

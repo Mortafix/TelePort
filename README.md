@@ -68,6 +68,10 @@ La copia della sessione usa il backup SQLite e lascia intatta la sessione origin
 - Gli aggiornamenti leggono gli ID successivi al cursore salvato atomicamente, non differenze di conteggio. Modifiche e cancellazioni vengono recepite dagli eventi mentre il client è connesso; gli ultimi messaggi ricevono anche una riconciliazione. Le cancellazioni storiche durante lunghi periodi offline non sono garantite dalla riconciliazione recente.
 - I lavori sopravvivono ai riavvii, hanno avanzamento, lease e tentativi limitati. La cache del report dipende dalla versione dati, dall'intervallo temporale e dal fuso; un cambiamento invalida i risultati coinvolti.
 
+**Aggiorna tutte le chat** elabora le conversazioni attive e mostra il totale dei messaggi scaricati. In **Attività e log** trovi la chat corrente, eventuali pause di Telegram e gli errori per conversazione. Il worker prova le altre chat anche quando una non è accessibile, poi prepara le statistiche. I tentativi successivi riprendono solo il lavoro rimasto. Un limite imposto da Telegram all’account può sospendere il gruppo.
+
+Dopo l’aggiornamento del software, la prima sincronizzazione ricontrolla i momenti esistenti. Le successive ricostruiscono solo la parte della cronologia interessata da modifiche, conservando le analisi dei momenti invariati.
+
 ## Sentiment OpenAI
 
 Imposta `OPENAI_API_KEY` sul server. Modello predefinito: `gpt-5.4-mini`, configurabile con `OPENAI_MODEL`. Usa Responses API con Structured Outputs, ragionamento basso, `store=False` e validazione di etichette, autori e riferimenti ai messaggi.

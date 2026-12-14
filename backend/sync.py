@@ -33,6 +33,14 @@ class TelegramUnavailable(RuntimeError):
     """A deliberately safe error suitable for showing in the admin console."""
 
 
+class TelegramPaused(TelegramUnavailable):
+    """A session or rate limit affects the whole account, not just one chat."""
+
+    def __init__(self, message, retry_after=0):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
 def message_type(message: Any) -> str:
     for attr, label in (("sticker", "sticker"), ("photo", "photo"), ("video", "video"),
                         ("voice", "audio"), ("audio", "audio"), ("document", "document"),
@@ -169,6 +177,10 @@ class TelegramService:
     async def _get_client(self):
         if not self._owner_file:
             raise TelegramUnavailable("Il worker Telegram non è attivo.")
+        if self.client and hasattr(self.client, "is_connected") and not self.client.is_connected():
+            await self.client.disconnect()
+            self.client = None
+            self._authorized = False
         new_client = self.client is None
         if new_client:
             self.settings.telegram_session_path.parent.mkdir(parents=True, exist_ok=True)
@@ -181,7 +193,7 @@ class TelegramService:
         if not await self.client.is_user_authorized():
             self._authorized = False
             raise TelegramUnavailable("Ricollega l'account Telegram dal pannello admin.")
-        if new_client or self._account_id is None:
+        if new_client or not self._authorized or self._account_id is None:
             me = await self.client.get_me()
             if self._account_id is not None and me.id != self._account_id:
                 await self.client.disconnect()
@@ -375,7 +387,7 @@ class TelegramService:
                 other = conn.execute("SELECT id FROM chats WHERE telegram_id=? AND id<>?", (telegram_id, chat["id"])).fetchone()
                 if other:
                     raise TelegramUnavailable("Questa conversazione Telegram è già associata a un'altra chat importata.")
-                conn.execute("UPDATE chats SET telegram_id=? WHERE id=?", (telegram_id, chat["id"]))
+                conn.execute("UPDATE chats SET telegram_id=?,last_message_id=0 WHERE id=?", (telegram_id, chat["id"]))
         return entity
 
     async def _legacy_identity_matches(self, client, chat_id, entity):
@@ -420,13 +432,35 @@ class TelegramService:
         return record
 
     async def sync_chat(self, chat_id, progress=None):
+        try:
+            return await self._sync_chat(chat_id, progress)
+        except Exception as error:
+            if type(error).__name__ in {"ChannelPrivateError", "ChatAdminRequiredError", "ChannelInvalidError", "PeerIdInvalidError"}:
+                raise TelegramUnavailable("La chat non è accessibile dall’account Telegram collegato.") from None
+            if type(error).__name__ == "FloodWaitError":
+                wait = int(getattr(error, "seconds", 60))
+                await report_progress(progress, stage="waiting", wait_seconds=wait)
+                raise TelegramPaused(f"Telegram richiede una pausa di {wait} secondi.", wait) from None
+            raise
+
+    async def _sync_chat(self, chat_id, progress):
         async with self._guard:
             with database(self.settings) as conn:
-                chat = conn.execute("SELECT * FROM chats WHERE id=?", (str(chat_id),)).fetchone()
+                chat = conn.execute("SELECT * FROM chats WHERE id=? AND archived=0", (str(chat_id),)).fetchone()
             if chat is None:
                 raise TelegramUnavailable("La conversazione non esiste più.")
-            client = await self._get_client()
-            entity = await self._resolve_chat(client, chat)
+            try:
+                async with asyncio.timeout(90):
+                    client = await self._get_client()
+            except TelegramUnavailable as error:
+                raise TelegramPaused(str(error)) from None
+            except (TimeoutError, OSError):
+                raise TelegramPaused("Connessione a Telegram non riuscita.") from None
+            try:
+                async with asyncio.timeout(90):
+                    entity = await self._resolve_chat(client, chat)
+            except ValueError:
+                raise TelegramUnavailable("Conversazione non trovata nell’account Telegram.") from None
             # First binding of a CSV chat refetches accessible history once to restore stable sender IDs.
             saved, changed, cursor = 0, 0, int(chat["last_message_id"] or 0) if chat["telegram_id"] else 0
             await report_progress(progress, stage="import", saved=0, chat_id=str(chat_id))
@@ -434,10 +468,17 @@ class TelegramService:
             retries = 0
             while True:
                 try:
-                    async for message in client.iter_messages(entity, min_id=cursor, reverse=True):
+                    history = aiter(client.iter_messages(entity, min_id=cursor, reverse=True))
+                    while True:
+                        # Bound a stalled network read, not the duration of a long import.
+                        async with asyncio.timeout(90):
+                            message = await anext(history, None)
+                        if message is None:
+                            break
                         if not getattr(message, "id", None) or not getattr(message, "date", None):
                             continue
-                        batch.append(await self._named_record(str(chat_id),message))
+                        async with asyncio.timeout(90):
+                            batch.append(await self._named_record(str(chat_id),message))
                         if len(batch) >= 250:
                             next_cursor = max(item["id"] for item in batch)
                             changed += save_messages(str(chat_id), batch, next_cursor, self.settings)
@@ -455,19 +496,22 @@ class TelegramService:
                     # Uncommitted messages are replayed after the last committed cursor.
                     batch = []
                     if type(error).__name__ != "FloodWaitError" or retries >= 3:
-                        raise TelegramUnavailable(self._safe_error(error)) from None
+                        raise
                     wait = int(getattr(error, "seconds", 60))
-                    if wait > 300:
-                        raise TelegramUnavailable("Telegram richiede una pausa lunga. L'aggiornamento potrà essere ripreso.") from None
+                    if wait > 60:
+                        raise
                     retries += 1
                     await report_progress(progress, stage="waiting", wait_seconds=wait, saved=saved, chat_id=str(chat_id))
                     await asyncio.sleep(max(1, wait))
-            changed += await self._reconcile_recent(client, entity, str(chat_id))
+                    await report_progress(progress, stage="import", saved=saved)
+            await report_progress(progress, stage="reconcile", saved=saved, chat_id=str(chat_id))
+            async with asyncio.timeout(90):
+                changed += await self._reconcile_recent(client, entity, str(chat_id))
+            await report_progress(progress, stage="moments", saved=saved, chat_id=str(chat_id))
+            from .analytics import rebuild_moments
+            await asyncio.to_thread(rebuild_moments, str(chat_id), settings=self.settings, incremental=True)
             with database(self.settings) as conn:
                 conn.execute("UPDATE chats SET last_sync=? WHERE id=?", (utcnow(), str(chat_id)))
-            # Rebuilding even after an idempotent replay repairs a crash between save and rebuild.
-            from .analytics import rebuild_moments
-            await asyncio.to_thread(rebuild_moments, str(chat_id), settings=self.settings)
             await report_progress(progress, stage="complete", saved=saved, changed=changed, chat_id=str(chat_id))
             return {"saved": saved, "changed": changed, "last_message_id": cursor}
 
@@ -498,7 +542,7 @@ class TelegramService:
 
     async def _on_message(self, event):
         with database(self.settings) as conn:
-            chat = conn.execute("SELECT id FROM chats WHERE telegram_id=?", (str(event.chat_id),)).fetchone()
+            chat = conn.execute("SELECT id FROM chats WHERE telegram_id=? AND archived=0", (str(event.chat_id),)).fetchone()
         if chat and getattr(event.message, "date", None):
             # Event delivery can have gaps: only history sync advances the durable history cursor.
             if save_messages(chat["id"], [await self._named_record(chat["id"],event.message)], settings=self.settings):
@@ -509,7 +553,7 @@ class TelegramService:
             # Telegram does not identify every private-chat deletion; do not guess a chat.
             return
         with database(self.settings) as conn:
-            chat = conn.execute("SELECT id FROM chats WHERE telegram_id=?", (str(event.chat_id),)).fetchone()
+            chat = conn.execute("SELECT id FROM chats WHERE telegram_id=? AND archived=0", (str(event.chat_id),)).fetchone()
         if chat and mark_deleted(chat["id"], list(event.deleted_ids), self.settings):
             self._schedule_rebuild(chat["id"])
 
@@ -520,7 +564,7 @@ class TelegramService:
         async def rebuild():
             await asyncio.sleep(2)
             from .analytics import rebuild_moments
-            await asyncio.to_thread(rebuild_moments, chat_id, settings=self.settings)
+            await asyncio.to_thread(rebuild_moments, chat_id, settings=self.settings, incremental=True)
         self._rebuild_tasks[chat_id] = asyncio.create_task(rebuild())
 
 
